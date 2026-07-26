@@ -1,7 +1,5 @@
 # go-tpm-tls-bench
 
-[![CI](https://github.com/bschaatsbergen/go-tpm-tls-bench/actions/workflows/ci.yml/badge.svg)](https://github.com/bschaatsbergen/go-tpm-tls-bench/actions/workflows/ci.yml)
-
 Research code. Measures the cost of a TLS client certificate whose private key
 is held in a TPM rather than in process memory.
 
