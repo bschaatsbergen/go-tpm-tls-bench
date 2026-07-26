@@ -106,15 +106,16 @@ func measure(label, unit string, n int, op func() error) (result, error) {
 	return r, nil
 }
 
-// benchmarkSigning times one signature over a 32 byte digest, the operation
-// TLS performs for CertificateVerify.
-func benchmarkSigning(label string, signer crypto.Signer, n int) (result, error) {
-	digest := make([]byte, 32)
+// benchmarkSigning times one signature, the operation TLS performs for
+// CertificateVerify. The digest is sized to the key's hash, since the TPM
+// rejects one that is not the width its scheme expects.
+func benchmarkSigning(label string, signer crypto.Signer, hash crypto.Hash, n int) (result, error) {
+	digest := make([]byte, hash.Size())
 	if _, err := rand.Read(digest); err != nil {
 		return result{}, err
 	}
 	return measure(label, "signature", n, func() error {
-		_, err := signer.Sign(rand.Reader, digest, crypto.SHA256)
+		_, err := signer.Sign(rand.Reader, digest, hash)
 		return err
 	})
 }
@@ -143,7 +144,7 @@ func (s *echoServer) serve(config *tls.Config) {
 			return
 		}
 		go func() {
-			defer conn.Close()
+			defer func() { _ = conn.Close() }()
 			tlsConn := tls.Server(conn, config)
 			if tlsConn.Handshake() != nil {
 				return
@@ -162,7 +163,7 @@ func (s *echoServer) serve(config *tls.Config) {
 }
 
 func (s *echoServer) addr() string { return s.listener.Addr().String() }
-func (s *echoServer) Close()       { s.listener.Close() }
+func (s *echoServer) Close()       { _ = s.listener.Close() }
 
 func roundTrip(conn *tls.Conn) error {
 	if _, err := conn.Write([]byte{1}); err != nil {
@@ -184,7 +185,7 @@ func benchmarkConnections(label string, server *echoServer, clientConfig *tls.Co
 		if err != nil {
 			return err
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		if conn.ConnectionState().DidResume {
 			resumed++
 		}
@@ -204,7 +205,7 @@ func benchmarkReuse(label string, server *echoServer, clientConfig *tls.Config, 
 	if err != nil {
 		return result{}, err
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	r, err := measure(label, "req", n, func() error { return roundTrip(conn) })
 	r.signatures = signer.signatures()
 	r.countsSigs = true

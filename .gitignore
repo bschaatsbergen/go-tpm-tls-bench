@@ -1,1 +1,3 @@
-vtpm-tls-bench
+go-tpm-tls-bench
+coverage.out
+.idea/

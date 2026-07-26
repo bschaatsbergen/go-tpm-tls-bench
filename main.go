@@ -28,6 +28,7 @@
 package main
 
 import (
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -55,19 +56,30 @@ type candidate struct {
 func main() {
 	device := flag.String("device", tpmtls.DefaultDevice, "TPM device to use")
 	handle := flag.Uint("handle", 0x81000004, "persistent handle to provision the benchmark key at")
+	curve := flag.String("curve", "p256", "ECDSA curve for the TPM key: p256 or p384")
 	signOps := flag.Int("signs", 100, "raw signing operations per key")
 	iterations := flag.Int("iterations", 50, "connections or requests per scenario")
+	evict := flag.Bool("evict", false, "remove the key at -handle and exit, for when a run was killed before it cleaned up")
 	flag.Parse()
 
-	if err := run(*device, tpmtls.Handle(*handle), *signOps, *iterations); err != nil {
+	if *evict {
+		if err := evictKey(*device, tpmtls.Handle(*handle)); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("evicted the key at %#x\n", *handle)
+		return
+	}
+
+	if err := run(*device, tpmtls.Handle(*handle), *curve, *signOps, *iterations); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run(device string, handle tpmtls.Handle, signOps, iterations int) error {
+func run(device string, handle tpmtls.Handle, curve string, signOps, iterations int) error {
 	// Play the agent: put a key in the TPM for the benchmark to find.
-	prov, err := provision(device, handle)
+	prov, err := provision(device, handle, curve)
 	if err != nil {
 		return err
 	}
@@ -83,15 +95,20 @@ func run(device string, handle tpmtls.Handle, signOps, iterations int) error {
 	if err != nil {
 		return err
 	}
-	defer key.Close()
+	defer func() { _ = key.Close() }()
 
 	nonExportable, err := key.NonExportable()
 	if err != nil {
 		return err
 	}
-	fmt.Printf("TPM key at %#x on %s, non-exportable per the TPM: %v\n", handle, device, nonExportable)
+	fmt.Printf("TPM key at %#x on %s, curve %s, non-exportable per the TPM: %v\n",
+		handle, device, curve, nonExportable)
 
-	softwareKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	softwareCurve := elliptic.P256()
+	if prov.hash == crypto.SHA384 {
+		softwareCurve = elliptic.P384()
+	}
+	softwareKey, err := ecdsa.GenerateKey(softwareCurve, rand.Reader)
 	if err != nil {
 		return err
 	}
@@ -145,7 +162,7 @@ func run(device string, handle tpmtls.Handle, signOps, iterations int) error {
 	// have no meaning here: there is no connection, only the signature.
 	fmt.Printf("\nRaw signing, %d signatures\n", signOps)
 	for _, c := range candidates {
-		r, err := benchmarkSigning(c.name, c.signer, signOps)
+		r, err := benchmarkSigning(c.name, c.signer, prov.hash, signOps)
 		if err != nil {
 			return err
 		}
@@ -159,7 +176,7 @@ func run(device string, handle tpmtls.Handle, signOps, iterations int) error {
 	if err != nil {
 		return err
 	}
-	r, err := benchmarkSigning("TPM key, transient", transient, signOps)
+	r, err := benchmarkSigning("TPM key, transient", transient, prov.hash, signOps)
 	release()
 	if err != nil {
 		return err

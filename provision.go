@@ -18,7 +18,7 @@ import (
 	"github.com/google/go-tpm/tpmutil"
 )
 
-// signingKeyTemplate is an ECDSA P-256 key created inside the TPM that can
+// signingKeyTemplate describes an ECDSA key created inside the TPM that can
 // never leave it:
 //
 //	FlagSensitiveDataOrigin  the TPM generates the private key
@@ -28,15 +28,35 @@ import (
 //
 // It is unrestricted on purpose. CertificateVerify signs a digest chosen by the
 // peer, and a restricted TPM key refuses that.
-var signingKeyTemplate = tpm2.Public{
-	Type:    tpm2.AlgECC,
-	NameAlg: tpm2.AlgSHA256,
-	Attributes: tpm2.FlagSign | tpm2.FlagSensitiveDataOrigin |
-		tpm2.FlagUserWithAuth | tpm2.FlagFixedTPM | tpm2.FlagFixedParent,
-	ECCParameters: &tpm2.ECCParams{
-		Sign:    &tpm2.SigScheme{Alg: tpm2.AlgECDSA, Hash: tpm2.AlgSHA256},
-		CurveID: tpm2.CurveNISTP256,
-	},
+//
+// The curve is a parameter because it changes the answer. P-256 is the common
+// default, and P-384 with SHA-384 is what CNSA 1.0 requires, so the cost of that
+// choice is worth being able to measure rather than assume.
+func signingKeyTemplate(curve string) (tpm2.Public, crypto.Hash, error) {
+	template := tpm2.Public{
+		Type: tpm2.AlgECC,
+		Attributes: tpm2.FlagSign | tpm2.FlagSensitiveDataOrigin |
+			tpm2.FlagUserWithAuth | tpm2.FlagFixedTPM | tpm2.FlagFixedParent,
+	}
+
+	switch curve {
+	case "p256":
+		template.NameAlg = tpm2.AlgSHA256
+		template.ECCParameters = &tpm2.ECCParams{
+			Sign:    &tpm2.SigScheme{Alg: tpm2.AlgECDSA, Hash: tpm2.AlgSHA256},
+			CurveID: tpm2.CurveNISTP256,
+		}
+		return template, crypto.SHA256, nil
+	case "p384":
+		template.NameAlg = tpm2.AlgSHA384
+		template.ECCParameters = &tpm2.ECCParams{
+			Sign:    &tpm2.SigScheme{Alg: tpm2.AlgECDSA, Hash: tpm2.AlgSHA384},
+			CurveID: tpm2.CurveNISTP384,
+		}
+		return template, crypto.SHA384, nil
+	default:
+		return tpm2.Public{}, 0, fmt.Errorf("unknown curve %q, want p256 or p384", curve)
+	}
 }
 
 // provisioned is a key this benchmark put in the TPM so it has something to
@@ -54,6 +74,11 @@ type provisioned struct {
 
 	// handle is where the key was persisted, and what we evict on cleanup.
 	handle tpmutil.Handle
+
+	// template and hash describe the key, so the transient comparison uses the
+	// same shape and the signing benchmark hashes to the right width.
+	template tpm2.Public
+	hash     crypto.Hash
 }
 
 // provision creates a signing key in the TPM at device and persists it at
@@ -62,7 +87,12 @@ type provisioned struct {
 // It refuses to write over an existing key. Persisting is destructive, and this
 // is a benchmark: leaving somebody's attestation key overwritten would be a
 // remarkably poor trade for a set of timings.
-func provision(device string, handle tpmutil.Handle) (*provisioned, error) {
+func provision(device string, handle tpmutil.Handle, curve string) (*provisioned, error) {
+	template, hash, err := signingKeyTemplate(curve)
+	if err != nil {
+		return nil, err
+	}
+
 	rwc, err := tpm2.OpenTPM(device)
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", device, err)
@@ -70,20 +100,20 @@ func provision(device string, handle tpmutil.Handle) (*provisioned, error) {
 
 	// ReadPublic succeeding means something already lives at this handle.
 	if _, _, _, err := tpm2.ReadPublic(rwc, handle); err == nil {
-		rwc.Close()
+		_ = rwc.Close()
 		return nil, fmt.Errorf("a key already exists at %#x, pass -handle to pick a free one", handle)
 	}
 
-	key, err := client.NewCachedKey(rwc, tpm2.HandleOwner, signingKeyTemplate, handle)
+	key, err := client.NewCachedKey(rwc, tpm2.HandleOwner, template, handle)
 	if err != nil {
-		rwc.Close()
+		_ = rwc.Close()
 		return nil, fmt.Errorf("create key at %#x: %w", handle, err)
 	}
 	// Drop our own reference. The key stays at the handle, which is the state a
 	// workload finds it in.
 	key.Close()
 
-	return &provisioned{rwc: rwc, handle: handle}, nil
+	return &provisioned{rwc: rwc, handle: handle, template: template, hash: hash}, nil
 }
 
 // transientSigner creates a key that is loaded but never persisted, and returns
@@ -97,7 +127,7 @@ func provision(device string, handle tpmutil.Handle) (*provisioned, error) {
 // object stays put in the TPM's own storage. The difference is large enough to
 // change how you would provision.
 func (p *provisioned) transientSigner() (crypto.Signer, func(), error) {
-	created, err := client.NewKey(p.rwc, tpm2.HandleOwner, signingKeyTemplate)
+	created, err := client.NewKey(p.rwc, tpm2.HandleOwner, p.template)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create transient key: %w", err)
 	}
@@ -106,7 +136,7 @@ func (p *provisioned) transientSigner() (crypto.Signer, func(), error) {
 		created.Close()
 		return nil, nil, fmt.Errorf("attach to transient key: %w", err)
 	}
-	return key, func() { key.Close(); created.Close() }, nil
+	return key, func() { _ = key.Close(); created.Close() }, nil
 }
 
 // cleanup evicts the key and closes the transport, leaving the TPM as we found
@@ -122,4 +152,21 @@ func (p *provisioned) cleanup() error {
 		return fmt.Errorf("evict key at %#x: %w", p.handle, evictErr)
 	}
 	return closeErr
+}
+
+// evictKey removes the key at handle. A benchmark that is killed rather than
+// returned from leaves its key behind, and persistent slots are few, so there
+// has to be a way to take one back.
+func evictKey(device string, handle tpmutil.Handle) error {
+	rwc, err := tpm2.OpenTPM(device)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", device, err)
+	}
+	defer func() { _ = rwc.Close() }()
+
+	if _, _, _, err := tpm2.ReadPublic(rwc, handle); err != nil {
+		return fmt.Errorf("no key at %#x: %w", handle, err)
+	}
+
+	return tpm2.EvictControl(rwc, "", tpm2.HandleOwner, handle, handle)
 }
