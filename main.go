@@ -183,6 +183,33 @@ func run(device string, handle tpmtls.Handle, curve string, signOps, iterations 
 	}
 	fmt.Println(" ", r)
 
+	// The transient penalty is charged to the transport, not to the object, so
+	// the persistent key pays it too while a transient object is loaded on the
+	// same descriptor. Measuring it here, against a key nothing else is touching,
+	// is the only way to tell that apart from the transient key simply being
+	// slow. Everything else in this benchmark keeps the signing transport clear,
+	// which is why the handshake numbers below are not affected.
+	fmt.Printf("\nPersistent key with an unrelated transient object loaded, %d signatures\n", signOps)
+	for _, load := range []struct {
+		label string
+		open  func() (func(), error)
+	}{
+		{"nothing loaded", func() (func(), error) { return func() {}, nil }},
+		{"same transport", prov.loadTransient},
+		{"other transport", func() (func(), error) { return prov.loadTransientElsewhere(device) }},
+	} {
+		flush, err := load.open()
+		if err != nil {
+			return err
+		}
+		r, err := benchmarkSigning(load.label, candidates[0].signer, prov.hash, signOps)
+		flush()
+		if err != nil {
+			return err
+		}
+		fmt.Println(" ", r)
+	}
+
 	fmt.Printf("\nOne connection per request, %d connections, no resumption\n", iterations)
 	for _, c := range candidates {
 		r, err := benchmarkConnections(c.name, server, clientConfig(c, nil), c.signer, iterations)

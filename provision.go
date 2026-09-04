@@ -139,6 +139,35 @@ func (p *provisioned) transientSigner() (crypto.Signer, func(), error) {
 	return key, func() { _ = key.Close(); created.Close() }, nil
 }
 
+// loadTransient loads a transient object and returns a function that flushes
+// it. Nothing ever signs with it, unlike transientSigner: it is here to occupy
+// the resource manager so the cost it imposes on an unrelated persistent key can
+// be measured.
+func (p *provisioned) loadTransient() (func(), error) {
+	created, err := client.NewKey(p.rwc, tpm2.HandleOwner, p.template)
+	if err != nil {
+		return nil, fmt.Errorf("create transient key: %w", err)
+	}
+	return func() { created.Close() }, nil
+}
+
+// loadTransientElsewhere does the same on a second transport, which is how
+// another process on the machine would hold one. Whether the penalty crosses
+// descriptors decides whether keeping transient objects off the signing path is
+// something you control or something you merely hope about your neighbours.
+func (p *provisioned) loadTransientElsewhere(device string) (func(), error) {
+	rwc, err := tpm2.OpenTPM(device)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", device, err)
+	}
+	created, err := client.NewKey(rwc, tpm2.HandleOwner, p.template)
+	if err != nil {
+		_ = rwc.Close()
+		return nil, fmt.Errorf("create transient key: %w", err)
+	}
+	return func() { created.Close(); _ = rwc.Close() }, nil
+}
+
 // cleanup evicts the key and closes the transport, leaving the TPM as we found
 // it. Persistent objects survive reboots, so skipping this would slowly fill the
 // TPM's limited persistent storage with keys from old benchmark runs.

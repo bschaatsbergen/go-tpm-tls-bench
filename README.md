@@ -64,6 +64,11 @@ Raw signing, 100 signatures
   software key       median    0.04 ms   p95    0.07 ms     21530 signature/s
   TPM key, transient median   21.70 ms   p95   22.19 ms        46 signature/s
 
+Persistent key with an unrelated transient object loaded, 100 signatures
+  nothing loaded     median    2.11 ms   p95    2.48 ms       472 signature/s
+  same transport     median   21.37 ms   p95   21.88 ms        48 signature/s
+  other transport    median    2.20 ms   p95    2.52 ms       453 signature/s
+
 One connection per request, 50 connections, no resumption
   TPM key            median    3.65 ms   p95    4.91 ms       258 conn/s    50 signatures
   software key       median    1.52 ms   p95    1.83 ms       635 conn/s    50 signatures
@@ -110,14 +115,24 @@ TPM key and the software key perform within noise of each other on both
 machines. In other words, the cost scales with the number of handshakes, not the
 number of requests.
 
-Two more things stood out, both of which vary by platform in size rather than
-direction.
+Three more things stood out, the first two of which vary by platform in size
+rather than direction.
 
 Holding the key as a transient object costs about ten times as much as a
 persistent key on SEV-SNP, and fifteen times as much on TDX. The kernel resource
 manager context-saves transient objects between commands, so every signature
 pays for swapping the key back into the TPM, while a persistent object stays in
 the TPM's own storage. If you can, provision a persistent key.
+
+That cost is charged to the transport rather than to the object. A persistent
+key nothing else is touching signs in 2.11 ms, and in 21.37 ms while an
+unrelated transient object sits loaded on the same descriptor: the same factor
+of ten, on a key that was never transient. It stops at the descriptor, where the
+same object costs 2.20 ms, so this is a property of the connection you sign on
+rather than of the machine. Provisioning a persistent key is necessary but not
+sufficient, then. The transport it signs on has to stay clear of transient
+objects too, and that is the part of this a workload actually controls. Measured
+on SEV-SNP with P-256.
 
 A P-384 signature costs 16% more than P-256 on SEV-SNP and 65% more on TDX,
 which comes down to 204 and 189 cold handshakes per second respectively. Session
